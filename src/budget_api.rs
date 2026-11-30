@@ -725,7 +725,7 @@ impl BudgetApi {
             .await
     }
 
-    /// Tombstone a saved schedule so detection can return
+    /// Delete a saved schedule so detection can return
     /// (`POST /api/v1/upcoming/schedules/{schedule_id}/clear`).
     pub async fn clear_schedule_override(&self, schedule_id: &str) -> Result<Value, String> {
         let id = encode_schedule_id(schedule_id)?;
@@ -4093,7 +4093,7 @@ mod tests {
         assert!(v["expand_note"]
             .as_str()
             .unwrap()
-            .contains("one occurrence"));
+            .contains("did not expand"));
         h.join().unwrap();
     }
 
@@ -4136,7 +4136,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_schedule_override_tombstones() {
+    async fn clear_schedule_override_deletes_the_row() {
         let (base, h, rx) = spawn_request_mock(vec![(
             "POST /api/v1/upcoming/schedules/payee-old%3Acat-rent/clear".into(),
             200,

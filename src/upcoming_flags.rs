@@ -66,7 +66,7 @@ pub fn annotate_upcoming(mut doc: Value, expand_requested: bool) -> Value {
     }
     if expand_requested && doc.get("expanded").and_then(|v| v.as_bool()) != Some(true) {
         doc["expand_note"] = json!(
-            "This budget API returned one occurrence per schedule. Count later dates from cadence and interval_days, and say they were inferred."
+            "This budget API did not expand the horizon. Weekly and biweekly rows here are every date it returned. For a schedule that has one row, count later dates from cadence and interval_days, and say they were inferred."
         );
     }
     if let Some(warnings) = warnings {
@@ -722,7 +722,7 @@ mod tests {
         assert!(late["expand_note"]
             .as_str()
             .unwrap()
-            .contains("one occurrence"));
+            .contains("did not expand"));
     }
 
     #[test]

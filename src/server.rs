@@ -1242,16 +1242,22 @@ impl ActualServer {
             GET /api/v1/upcoming. \
             days is an optional horizon from 1 to 365 (server default 60). \
             lookback_months is optional history from 1 to 36 (server default 6). \
-            expand=true sends expand=1 and asks for every occurrence in \
-            [today, today+days], including the day at the end of the horizon. \
-            Pass days far enough to cover the dates you need (February rent is \
-            not in a 60-day window that starts in late November). Each occurrence \
-            reuses the schedule mean. The row id is schedule_id, '#', and the date. \
-            schedule_id is what dismiss_schedule_override and \
-            clear_schedule_override take. Omit expand for one next date per \
-            schedule. If this server cannot expand, expanded is false and \
-            expand_note says to infer later dates from cadence and interval_days \
-            and to say they were inferred. \
+            expand=true sends expand=1 and asks for every occurrence of every \
+            cadence in [today, today+days], including the day at the end of the \
+            horizon. Pass days far enough to cover the dates you need (February \
+            rent is not in a 60-day window that starts in late November). Each \
+            row's mean_amount_cents is that schedule's mean, repeated. \
+            horizon_amount_cents is already mean times occurrences_in_horizon; \
+            read it once per schedule_id. Summing horizon_amount_cents across \
+            rows counts the bill again. When expand is set, the row id is \
+            schedule_id, '#', and the date. schedule_id is what \
+            dismiss_schedule_override and clear_schedule_override take. Omit \
+            expand and monthly, quarterly, and yearly schedules stay one next \
+            date, while weekly and biweekly still list every date in the horizon. \
+            expanded is that query flag. If expand was requested and expanded is \
+            not true, expand_note says this server did not project later dates: \
+            count them from cadence and interval_days for a schedule that has \
+            one row, and say they were inferred. \
             Amounts are ledger-signed integer cents. kind is income (payday) or \
             expense (bill). \
             source is detected (inferred this request and not stored; confidence \
@@ -1264,16 +1270,22 @@ impl ActualServer {
             payee id is a second schedule. \
             stale, possible_duplicate_of, and duplicate_reason come from the \
             budget API when it sends them (along with duplicate_rule and \
-            source_legend). Trust those and do not re-derive them. Otherwise the \
-            same rule is applied here: stale is true and possible_duplicate_of \
-            names the other schedule only when that schedule shares the category, \
-            the amounts are within 15% of the larger, and its last_date is newer \
-            by more than this schedule's interval_days. A late bill with no such \
-            sibling stays stale false. Two schedules on the same payee are not \
+            source_legend). Trust those and do not re-derive them. Otherwise this \
+            server applies the same rename-twin rule and sets duplicate_rule to \
+            say so. A pair needs payee names that still match after ACH and \
+            transfer words are removed, different payee ids, the same category, \
+            amounts within 15% of the larger, the same cadence, and due days \
+            within 10 calendar days (monthly, quarterly, yearly) or 2 weekdays \
+            (weekly, biweekly). A missing due_day is not a pair. The other \
+            last_date must be newer by more than this schedule's interval_days. \
+            Different merchants are not duplicates. ChatGPT, Claude, and Cursor \
+            are not pairs. City of Anna is not Grayson Collin. A late bill with \
+            no twin stays stale false. Two schedules on the same payee are not \
             duplicates. schedule_warnings lists the pairs. \
-            Hide a saved schedule with dismiss_schedule_override (detection stays \
-            suppressed). Tombstone one so detection can return with \
-            clear_schedule_override. This tool does not create a schedule."
+            Hide a saved schedule with dismiss_schedule_override (the row stays, \
+            with hidden true, so detection cannot bring that bill back). Delete \
+            the saved row so detection can return with clear_schedule_override. \
+            This tool does not create a schedule."
     )]
     async fn upcoming(
         &self,
@@ -1290,13 +1302,14 @@ impl ActualServer {
     }
 
     #[tool(
-        "List saved upcoming schedule overrides from live REST. \
+        "List saved upcoming schedule rows from live REST. \
             GET /api/v1/upcoming/schedules. \
-            Returns every saved row that is not tombstoned, including hidden \
-            dismissals. On a stored row, source is manual when manual is true and \
-            override otherwise. hidden is separate from source. Pure detections \
-            are not listed. Requires the budget API from \
-            ForrestThump/liberado-budget#44. Does not create a schedule."
+            Returns every saved row, including hidden dismissals. A cleared id \
+            is absent because clear deletes the row. On a stored row, source is \
+            manual when manual is true and override otherwise. hidden is \
+            separate from source. Pure detections are not listed. Requires the \
+            budget API from ForrestThump/liberado-budget#44. Does not create a \
+            schedule."
     )]
     async fn list_schedule_overrides(&self) -> McpResult<String> {
         let api = self.budget_writes()?;
@@ -1314,7 +1327,9 @@ impl ActualServer {
             expanded occurrence id (those contain # and a date). Hiding keeps \
             the row, so detection cannot bring the bill back. Returns \
             {deleted, hidden: true}. deleted is the dismissed schedule id. \
-            Requires the budget API from ForrestThump/liberado-budget#44. \
+            An id that is not saved and that detection would not emit is 404 \
+            and writes nothing. Requires the budget API from \
+            ForrestThump/liberado-budget#44. \
             To let detection return, use clear_schedule_override."
     )]
     async fn dismiss_schedule_override(&self, schedule_id: String) -> McpResult<String> {
@@ -1327,12 +1342,14 @@ impl ActualServer {
     }
 
     #[tool(
-        "Tombstone a saved upcoming schedule so detection can return. \
+        "Delete a saved upcoming schedule so detection can return. \
             POST /api/v1/upcoming/schedules/{schedule_id}/clear. \
             Pass schedule_id, not an expanded occurrence id (those contain # and \
             a date). An override stops replacing detection, and a dismissal stops \
-            suppressing the bill. Idempotent. Returns {cleared, removed}. removed \
-            is false when no live row existed. Requires the budget API from \
+            suppressing the bill. Returns {cleared, removed}. removed is false \
+            only when that row is already gone and detection still emits the id. \
+            A second clear of a manual schedule that detection does not emit is \
+            404, and an unknown id is 404. Requires the budget API from \
             ForrestThump/liberado-budget#44."
     )]
     async fn clear_schedule_override(&self, schedule_id: String) -> McpResult<String> {
