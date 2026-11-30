@@ -3993,6 +3993,7 @@ mod tests {
                         "next_date": "2026-12-01",
                         "interval_days": 30,
                         "cadence": "monthly",
+                        "due_day": 1,
                         "source": "override",
                         "confidence": 1.0
                     },
@@ -4007,6 +4008,7 @@ mod tests {
                         "next_date": "2026-12-02",
                         "interval_days": 30,
                         "cadence": "monthly",
+                        "due_day": 2,
                         "source": "detected",
                         "confidence": 1.0
                     }

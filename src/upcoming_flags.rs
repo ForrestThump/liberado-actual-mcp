@@ -4,20 +4,39 @@
 //! `duplicate_reason` on each bill. When those fields (or top-level
 //! `duplicate_rule`) are present, they are left as the server sent them.
 //!
-//! An older payload has none of them. This module then applies that PR's rule
-//! so the tool shape does not change across the deploy: `stale` is true, and
-//! `possible_duplicate_of` names the other schedule, only when that schedule
-//! shares the category, the amounts are within 15% of the larger, and its
-//! `last_date` is newer by more than this schedule's `interval_days`. A late
-//! bill with no such sibling stays `stale: false`. Rows that share a payee id
-//! are not duplicates. `schedule_id` (or `id` before `#`) groups expanded
-//! occurrences so they are judged once.
+//! An older payload has none of them. This module then applies that PR's
+//! rename-twin rule and sets `duplicate_rule` so the tool shape stays stable:
+//! `stale` is true, and `possible_duplicate_of` names the other schedule, only
+//! when the payee names still match once ACH and transfer words are removed,
+//! the payee ids differ, the category matches, the amounts are within 15% of
+//! the larger, the cadence matches, the due day is within 10 calendar days
+//! (monthly and longer) or 2 weekdays (weekly and biweekly), and the other
+//! `last_date` is newer by more than this schedule's `interval_days`. A missing
+//! `due_day` is not a pair. A late bill with no such sibling stays
+//! `stale: false`. Rows that share a payee id are not duplicates. `schedule_id`
+//! (or `id` before `#`) groups expanded occurrences so they are judged once.
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
-const AMOUNT_TOLERANCE_PERCENT: u64 = 15;
+const AMOUNT_SIMILAR_PERCENT: u64 = 15;
+const DOM_DUE_SLACK: i64 = 10;
+const WEEKDAY_DUE_SLACK: i64 = 2;
+const MIN_TWIN_TOKEN: usize = 4;
+
+/// Stamped when this server fills in flags the budget API did not send.
+const CLIENT_DUPLICATE_RULE: &str = "\
+Applied here because the budget API did not send stale, possible_duplicate_of, \
+duplicate_reason, or duplicate_rule. stale is true and possible_duplicate_of is \
+set only for a rename twin: the payee names match once ACH and transfer noise is \
+removed (one name's words are contained in the other, they share a word of 4 or \
+more letters, or the remaining words are equal), the payee ids differ, the \
+category matches, the amount is within 15% of the larger amount, the cadence \
+matches, and the due day is within 10 calendar days (monthly, quarterly, yearly) \
+or 2 weekdays (weekly, biweekly). A missing due_day is not a pair. The twin's \
+last_date must also be newer by more than this schedule's interval_days. \
+Different merchants are never paired. A bill with no twin is not stale.";
 
 pub fn annotate_upcoming(mut doc: Value, expand_requested: bool) -> Value {
     if !doc.is_object() {
@@ -30,6 +49,7 @@ pub fn annotate_upcoming(mut doc: Value, expand_requested: bool) -> Value {
     let owned = server_owns_flags(&doc, &bills);
     if !owned {
         flag_duplicates(&mut bills);
+        doc["duplicate_rule"] = json!(CLIENT_DUPLICATE_RULE);
     }
     let warnings = if doc
         .get("schedule_warnings")
@@ -81,27 +101,24 @@ fn flag_duplicates(bills: &mut [Value]) {
     let mut targets: HashMap<String, Option<String>> = HashMap::new();
     for key in &order {
         let rep = groups[key][0];
-        let mut best: Option<(i64, u64, String)> = None;
+        let mut best: Option<(i64, String)> = None;
         for other in &order {
             if other == key {
                 continue;
             }
             let other_rep = groups[other][0];
-            let Some(hit) = duplicate_hit(&bills[rep], &bills[other_rep]) else {
+            let Some(live_last) = duplicate_hit(&bills[rep], &bills[other_rep]) else {
                 continue;
             };
             let replace = match &best {
                 None => true,
-                Some((last, gap, id)) => {
-                    hit.0 > *last
-                        || (hit.0 == *last && (hit.1 < *gap || (hit.1 == *gap && other < id)))
-                }
+                Some((last, id)) => live_last > *last || (live_last == *last && other < id),
             };
             if replace {
-                best = Some((hit.0, hit.1, other.clone()));
+                best = Some((live_last, other.clone()));
             }
         }
-        targets.insert(key.clone(), best.map(|(_, _, id)| id));
+        targets.insert(key.clone(), best.map(|(_, id)| id));
     }
 
     for key in &order {
@@ -145,33 +162,43 @@ fn flag_duplicates(bills: &mut [Value]) {
     }
 }
 
-/// `(live last_date ordinal, amount gap)` when `live` makes `stale` a duplicate.
-fn duplicate_hit(stale: &Value, live: &Value) -> Option<(i64, u64)> {
-    if schedule_key(stale) == schedule_key(live)
-        || !different_payee(stale, live)
-        || !same_category(stale, live)
+/// Live `last_date` ordinal when `live` is a rename twin of `stale`.
+fn duplicate_hit(stale: &Value, live: &Value) -> Option<i64> {
+    if schedule_key(stale) == schedule_key(live) || !payees_are_twins(stale, live) {
+        return None;
+    }
+    if !same_category(stale, live)
+        || !amounts_similar(stale, live)
+        || !cadence_matches(stale, live)
+        || !due_days_match(stale, live)
     {
         return None;
     }
-    let gap = amount_gap(stale, live)?;
     let stale_last = last_ord(stale)?;
     let live_last = last_ord(live)?;
-    let newer_by = live_last - stale_last;
-    if newer_by <= interval_days(stale) {
+    let interval = interval_days(stale).max(1);
+    if live_last <= stale_last + interval {
         return None;
     }
-    Some((live_last, gap))
+    Some(live_last)
 }
 
 fn reason_text(stale: &Value, live: &Value, live_key: &str, days: i64) -> String {
-    let category = text(stale, "category_name").unwrap_or("");
+    let category = text(stale, "category_name")
+        .filter(|name| !name.is_empty())
+        .or_else(|| text(stale, "category_id"))
+        .unwrap_or("");
+    let stale_name = text(stale, "payee_name").unwrap_or("");
     let live_name = text(live, "payee_name").unwrap_or("");
+    let cadence = text(stale, "cadence").unwrap_or("");
+    let stale_due = json_i64(stale, "due_day").unwrap_or(0);
+    let live_due = json_i64(live, "due_day").unwrap_or(0);
     let stale_amt = amount_cents(stale).unwrap_or(0);
     let live_amt = amount_cents(live).unwrap_or(0);
     let stale_last = text(stale, "last_date").unwrap_or("");
     let live_last = text(live, "last_date").unwrap_or("");
     format!(
-        "same category \"{category}\" with a similar amount (this {stale_amt} cents, {live_name} {live_amt} cents); last_date {stale_last} is {days} days older than {live_last} on schedule {live_key}"
+        "payee \"{stale_name}\" looks like a rename of \"{live_name}\" (category \"{category}\", cadence {cadence}, due day {stale_due} vs {live_due}, amount {stale_amt} cents vs {live_amt} cents); last_date {stale_last} is {days} days older than {live_last} on schedule {live_key}"
     )
 }
 
@@ -227,14 +254,20 @@ fn schedule_key(bill: &Value) -> String {
         .to_string()
 }
 
-fn different_payee(a: &Value, b: &Value) -> bool {
+fn payees_are_twins(a: &Value, b: &Value) -> bool {
+    if same_payee_id(a, b) {
+        return false;
+    }
+    token_sets_nest(
+        text(a, "payee_name").unwrap_or(""),
+        text(b, "payee_name").unwrap_or(""),
+    )
+}
+
+fn same_payee_id(a: &Value, b: &Value) -> bool {
     match (nonempty(a, "payee_id"), nonempty(b, "payee_id")) {
-        (Some(left), Some(right)) => left != right,
-        _ => {
-            let left = text(a, "payee_name").unwrap_or("").trim();
-            let right = text(b, "payee_name").unwrap_or("").trim();
-            !left.is_empty() && !left.eq_ignore_ascii_case(right)
-        }
+        (Some(left), Some(right)) => left == right,
+        _ => false,
     }
 }
 
@@ -250,21 +283,126 @@ fn same_category(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn amount_gap(a: &Value, b: &Value) -> Option<u64> {
-    let left = amount_cents(a)?;
-    let right = amount_cents(b)?;
-    if left.signum() != right.signum() && left != 0 && right != 0 {
-        return None;
+fn cadence_matches(a: &Value, b: &Value) -> bool {
+    match (nonempty(a, "cadence"), nonempty(b, "cadence")) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => false,
     }
+}
+
+fn due_days_match(a: &Value, b: &Value) -> bool {
+    let Some(cadence) = nonempty(a, "cadence") else {
+        return false;
+    };
+    let (Some(left), Some(right)) = (json_i64(a, "due_day"), json_i64(b, "due_day")) else {
+        return false;
+    };
+    if cadence.eq_ignore_ascii_case("weekly") || cadence.eq_ignore_ascii_case("biweekly") {
+        weekday_distance(left, right) <= WEEKDAY_DUE_SLACK
+    } else {
+        dom_distance(left, right) <= DOM_DUE_SLACK
+    }
+}
+
+fn weekday_distance(a: i64, b: i64) -> i64 {
+    let d = (a - b).rem_euclid(7);
+    d.min(7 - d)
+}
+
+fn dom_distance(a: i64, b: i64) -> i64 {
+    let d = (a - b).abs();
+    d.min(31 - d)
+}
+
+/// Merchant words, uppercased, with bank-rail noise and phone numbers removed.
+fn payee_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            buf.push(c.to_ascii_uppercase());
+        } else if c != '&' {
+            commit_token(&mut tokens, &mut buf);
+        }
+    }
+    commit_token(&mut tokens, &mut buf);
+    tokens
+}
+
+fn commit_token(tokens: &mut Vec<String>, buf: &mut String) {
+    let keep = buf.len() >= 3 && !buf.chars().all(|c| c.is_ascii_digit()) && !is_payee_noise(buf);
+    if keep {
+        tokens.push(std::mem::take(buf));
+    } else {
+        buf.clear();
+    }
+}
+
+fn is_payee_noise(token: &str) -> bool {
+    const NOISE: &[&str] = &[
+        "ACH",
+        "AND",
+        "AUTOPAY",
+        "CARD",
+        "COMPANY",
+        "CREDIT",
+        "DEBIT",
+        "FOR",
+        "FROM",
+        "INC",
+        "LLC",
+        "ONLINE",
+        "PAYMENT",
+        "PAYROLL",
+        "PMT",
+        "POS",
+        "PURCHASE",
+        "RTL",
+        "SUB",
+        "THE",
+        "TRANSFER",
+        "WEB",
+        "WITHDRAWAL",
+    ];
+    NOISE.binary_search(&token).is_ok()
+}
+
+fn token_sets_nest(a: &str, b: &str) -> bool {
+    let left = payee_tokens(a);
+    let right = payee_tokens(b);
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left == right {
+        return true;
+    }
+    let nested = tokens_cover(&left, &right) || tokens_cover(&right, &left);
+    nested && shares_long_token(&left, &right)
+}
+
+fn tokens_cover(inner: &[String], outer: &[String]) -> bool {
+    inner
+        .iter()
+        .all(|token| outer.iter().any(|other| other == token))
+}
+
+fn shares_long_token(a: &[String], b: &[String]) -> bool {
+    a.iter()
+        .any(|token| token.len() >= MIN_TWIN_TOKEN && b.iter().any(|other| other == token))
+}
+
+fn amounts_similar(a: &Value, b: &Value) -> bool {
+    let (Some(left), Some(right)) = (amount_cents(a), amount_cents(b)) else {
+        return false;
+    };
+    let left = left.unsigned_abs();
+    let right = right.unsigned_abs();
+    if left == 0 || right == 0 {
+        return false;
+    }
+    let larger = left.max(right);
     let diff = left.abs_diff(right);
-    let max = left.unsigned_abs().max(right.unsigned_abs());
-    if max == 0 {
-        return Some(0);
-    }
-    if diff.saturating_mul(100) > max.saturating_mul(AMOUNT_TOLERANCE_PERCENT) {
-        return None;
-    }
-    Some(diff)
+    diff.saturating_mul(100) <= larger.saturating_mul(AMOUNT_SIMILAR_PERCENT)
 }
 
 fn interval_days(bill: &Value) -> i64 {
@@ -359,6 +497,7 @@ mod tests {
             "last_date": last_date,
             "mean_amount_cents": cents,
             "cadence": cadence,
+            "due_day": due_day_for(cadence, next_date),
             "interval_days": interval,
             "source": source,
             "confidence": confidence,
@@ -366,9 +505,20 @@ mod tests {
         })
     }
 
-    /// Appendix D (today 2026-11-20). The fallback uses the budget API's rule,
-    /// so two unrelated inference bills of about $21 are duplicates when one
-    /// `last_date` is newer by more than a month. A merely late bill is not.
+    /// Day-of-month, or Sunday-0 weekday for weekly and biweekly, from `next_date`.
+    fn due_day_for(cadence: &str, next_date: &str) -> i64 {
+        if cadence.eq_ignore_ascii_case("weekly") || cadence.eq_ignore_ascii_case("biweekly") {
+            let ord = parse_ymd(next_date).expect("next_date");
+            // 1970-01-01 is Thursday. Sunday is 0.
+            (ord + 4).rem_euclid(7)
+        } else {
+            next_date.rsplit('-').next().unwrap().parse().expect("day")
+        }
+    }
+
+    /// Appendix D (today 2026-11-20). Rename twins stay stale. Different
+    /// merchants in one category, including the inference bills, do not. A
+    /// merely late bill does not.
     fn appendix_d() -> Value {
         json!({
             "today": "2026-11-20",
@@ -431,14 +581,13 @@ mod tests {
         assert_eq!(doc["expanded"], false);
         assert!(doc.get("expand_note").is_none());
         assert_eq!(doc["horizon_days"], 365);
+        assert!(doc["duplicate_rule"]
+            .as_str()
+            .unwrap()
+            .contains("rename twin"));
         assert_eq!(
             warning_pairs(&doc),
             vec![
-                (
-                    "ANTHROPIC* CLAUDE SUB 4152360599 CA".into(),
-                    "CURSOR AI POWE".into()
-                ),
-                ("OPENAI *CHATGPT".into(), "CURSOR AI POWE".into()),
                 ("ACH Withdrawal TOYOTA ACH RTL WEB".into(), "Toyota".into()),
                 (
                     "Early Pay PAYROLL ACH from RAYTHEON COMPANY".into(),
@@ -463,6 +612,7 @@ mod tests {
             by_name(&doc, "Transfer to Venmo")["id"]
         );
         let reason = rent["duplicate_reason"].as_str().unwrap();
+        assert!(reason.contains("looks like a rename"), "{reason}");
         assert!(reason.contains("61 days older"), "{reason}");
         assert!(reason.contains("Transfer to Venmo"), "{reason}");
         assert_eq!(by_name(&doc, "Transfer to Venmo")["stale"], false);
@@ -470,6 +620,8 @@ mod tests {
 
         for name in [
             "CURSOR AI POWE",
+            "OPENAI *CHATGPT",
+            "ANTHROPIC* CLAUDE SUB 4152360599 CA",
             "GROK XAI 8002698161 CA",
             "Payment",
             "INTEREST CHARGE ON PURCHASES",
@@ -591,7 +743,9 @@ mod tests {
                         "mean_amount_cents": -185000,
                         "last_date": "2026-09-02",
                         "next_date": "2026-12-01",
-                        "interval_days": 30
+                        "interval_days": 30,
+                        "cadence": "monthly",
+                        "due_day": 1
                     },
                     {
                         "id": "old:rent#2027-01-01",
@@ -604,7 +758,9 @@ mod tests {
                         "mean_amount_cents": -185000,
                         "last_date": "2026-09-02",
                         "next_date": "2027-01-01",
-                        "interval_days": 30
+                        "interval_days": 30,
+                        "cadence": "monthly",
+                        "due_day": 1
                     },
                     {
                         "id": "new:rent#2026-12-02",
@@ -617,7 +773,9 @@ mod tests {
                         "mean_amount_cents": -185000,
                         "last_date": "2026-11-02",
                         "next_date": "2026-12-02",
-                        "interval_days": 30
+                        "interval_days": 30,
+                        "cadence": "monthly",
+                        "due_day": 2
                     }
                 ]
             }),
@@ -630,6 +788,86 @@ mod tests {
         assert_eq!(doc["schedule_warnings"].as_array().unwrap().len(), 1);
         assert_eq!(doc["schedule_warnings"][0]["schedule_id"], "old:rent");
         assert!(doc.get("expand_note").is_none());
+    }
+
+    #[test]
+    fn missing_due_day_is_not_a_pair() {
+        let mut old = bill(
+            "ACH Withdrawal VENMO PAYMENT",
+            "Rent",
+            "2026-12-01",
+            "2026-09-02",
+            -185000,
+            "monthly",
+            30,
+            "override",
+            1.0,
+        );
+        let mut live = bill(
+            "Transfer to Venmo",
+            "Rent",
+            "2026-12-02",
+            "2026-11-02",
+            -185000,
+            "monthly",
+            30,
+            "detected",
+            1.0,
+        );
+        old.as_object_mut().unwrap().remove("due_day");
+        live.as_object_mut().unwrap().remove("due_day");
+        let doc = annotate_upcoming(json!({"today": "2026-11-20", "bills": [old, live]}), false);
+        assert_eq!(doc["bills"][0]["stale"], false);
+        assert_eq!(doc["bills"][1]["stale"], false);
+    }
+
+    #[test]
+    fn stale_city_utility_is_not_grayson() {
+        let doc = annotate_upcoming(
+            json!({
+                "today": "2026-11-20",
+                "bills": [
+                    bill("CITY OF ANNA UT", "Utilities", "2026-12-13", "2026-09-03", -23452, "monthly", 30, "detected", 0.44),
+                    bill("Grayson Collin", "Utilities", "2026-12-10", "2026-11-10", -26000, "monthly", 30, "detected", 0.87),
+                ]
+            }),
+            false,
+        );
+        assert_eq!(doc["bills"][0]["stale"], false);
+        assert_eq!(doc["bills"][1]["stale"], false);
+        assert!(doc["schedule_warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn payee_names_match_renames_and_not_other_merchants() {
+        assert!(token_sets_nest(
+            "ACH Withdrawal VENMO PAYMENT",
+            "Transfer to Venmo"
+        ));
+        assert!(token_sets_nest("CITY OF ANNA UT", "City of Anna"));
+        assert!(token_sets_nest(
+            "ACH Withdrawal TOYOTA ACH RTL WEB",
+            "Toyota"
+        ));
+        assert!(token_sets_nest(
+            "ACH Withdrawal Ch JesusChrist DONATION",
+            "Donation"
+        ));
+        assert!(token_sets_nest(
+            "Early Pay PAYROLL ACH from RAYTHEON COMPANY",
+            "Raytheon"
+        ));
+        assert!(token_sets_nest("PG&E", "PGE"));
+        assert!(!token_sets_nest("CITY OF ANNA UT", "Grayson Collin"));
+        assert!(!token_sets_nest("CURSOR AI POWE", "OPENAI *CHATGPT"));
+        assert!(!token_sets_nest(
+            "ANTHROPIC* CLAUDE SUB 4152360599 CA",
+            "CURSOR AI POWE"
+        ));
+        assert!(!token_sets_nest(
+            "OPENAI *CHATGPT",
+            "ANTHROPIC* CLAUDE SUB 4152360599 CA"
+        ));
     }
 
     #[test]
